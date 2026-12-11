@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# agents: what AI harnesses this machine has, how to call each, and how much of its limit is used.
+# pace = used % minus time passed in the window; positive means burning too fast.
+
+line() { # name used window_seconds resets_at
+  jq -rn --arg n "$1" --argjson u "$2" --argjson len "$3" --argjson at "$4" '
+    (100 * (now - ($at - $len)) / $len | if . < 0 then 0 elif . > 100 then 100 else . end) as $e
+    | (($u - $e) * 10 | round / 10) as $p
+    | "  \($n): \($u)% used, pace \(if $p >= 0 then "+" else "" end)\($p), resets \($at | localtime | strftime("%a %H:%M"))"'
+}
+
+claude_usage() {
+  local tok raw
+  tok=$(jq -r '.claudeAiOauth.accessToken // empty' "$HOME/.claude/.credentials.json" 2>/dev/null)
+  [ -n "$tok" ] || { echo "  usage: unknown (not logged in for this user)"; return; }
+  # the token goes to curl on stdin, never in argv
+  raw=$(printf 'header = "Authorization: Bearer %s"\nheader = "anthropic-beta: oauth-2025-04-20"\n' "$tok" |
+    curl -s -m 4 -K - https://api.anthropic.com/api/oauth/usage)
+  raw=$(jq -r 'def ep: sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601;
+    "\(.five_hour.utilization) \(.five_hour.resets_at | ep) \(.seven_day.utilization) \(.seven_day.resets_at | ep)"' <<<"$raw" 2>/dev/null)
+  [ -n "$raw" ] || { echo "  usage: unknown (fetch failed)"; return; }
+  read -r u5 r5 u7 r7 <<<"$raw"
+  line 5h "$u5" 18000 "$r5"
+  line week "$u7" 604800 "$r7"
+}
+
+harness() { # name, how to call, mcp command
+  command -v "$1" >/dev/null || return 1
+  printf '%s\n  call: %s\n  mcp:  %s\n' "$1" "$2" "$3"
+}
+
+harness claude 'claude -p "<prompt>"' 'claude mcp list' && claude_usage
+for h in 'agy|agy -p "<prompt>"|agy mcp list' 'opencode|opencode run "<prompt>"|opencode mcp list' 'codex|codex exec "<prompt>"|codex mcp list'; do
+  IFS='|' read -r n c m <<<"$h"
+  # no known way to read these limits yet
+  harness "$n" "$c" "$m" && echo "  usage: unknown"
+done
+command -v todo >/dev/null && printf 'todo\n  call: todo next | todo add | todo show ID\n'
